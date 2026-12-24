@@ -155,31 +155,34 @@
     function isBaseChange(block) {  // this will always be a degenerate, single line block
       const leftRange = block.left.range, rightRange = block.right.range;
       if (!(leftRange || rightRange)) return false;
-      const leftUnchangedIndex = leftRange ?
-        sortedIndex(lineDiffs.leftBaseToLeftHead.reverseUnchangedRanges, leftRange[0]) : -1;
-      const rightUnchangedIndex = rightRange ?
-        sortedIndex(lineDiffs.rightBaseToRightHead.reverseUnchangedRanges, rightRange[0]) : -1;
-      if (leftRange && leftUnchangedIndex % 2 === 0) return false;
-      if (rightRange && rightUnchangedIndex % 2 === 0) return false;
-      if (leftRange && rightRange) return true;
-      if (leftRange) {  // left unchanged, no right range
-        const leftBaseLine =
-          lineDiffs.leftBaseToLeftHead.forwardUnchangedRanges[leftUnchangedIndex - 1] +
-          leftRange[0] -
-          lineDiffs.leftBaseToLeftHead.reverseUnchangedRanges[leftUnchangedIndex - 1];
-        const baseUnchangedIndex =
-          sortedIndex(lineDiffs.leftBaseToRightBase.forwardUnchangedRanges, leftBaseLine);
-        if (baseUnchangedIndex % 2 === 1) return false;
-      } else {  // right unchanged, no left range
-        const rightBaseLine =
-          lineDiffs.rightBaseToRightHead.forwardUnchangedRanges[rightUnchangedIndex - 1] +
-          rightRange[0] -
-          lineDiffs.rightBaseToRightHead.reverseUnchangedRanges[rightUnchangedIndex - 1];
-        const baseUnchangedIndex =
-          sortedIndex(lineDiffs.leftBaseToRightBase.reverseUnchangedRanges, rightBaseLine);
-        if (baseUnchangedIndex % 2 === 1) return false;
+      const leftBaseLine = leftRange ?
+        mapToBaseLine(lineDiffs.leftBaseToLeftHead, leftRange[0]) : null;
+      const rightBaseLine = rightRange ?
+        mapToBaseLine(lineDiffs.rightBaseToRightHead, rightRange[0]) : null;
+      if (leftBaseLine === undefined || rightBaseLine === undefined) return false;
+      const {forwardUnchangedRanges, reverseUnchangedRanges} = lineDiffs.leftBaseToRightBase;
+      const leftBaseIndex = leftRange ? sortedIndex(forwardUnchangedRanges, leftBaseLine) : -1;
+      const rightBaseIndex = rightRange ? sortedIndex(reverseUnchangedRanges, rightBaseLine) : -1;
+      if (!(leftRange && rightRange)) {
+        // A line on one side only must have been added or removed between the bases.
+        return (leftRange ? leftBaseIndex : rightBaseIndex) % 2 === 0;
       }
-      return true;
+      // Aligning heads by whitespace-normalized text can pair lines carried over from unrelated
+      // base lines, so the two base lines must either be the same line or come from the same hunk
+      // of changes between the bases.
+      if (leftBaseIndex !== rightBaseIndex) return false;
+      if (leftBaseIndex % 2 === 0) return true;
+      return leftBaseLine - forwardUnchangedRanges[leftBaseIndex - 1] ===
+        rightBaseLine - reverseUnchangedRanges[rightBaseIndex - 1];
+    }
+
+    // Maps a head line number to the base line it was carried over from, or returns undefined if the
+    // head changed the line.
+    function mapToBaseLine(baseToHead, headLine) {
+      const index = sortedIndex(baseToHead.reverseUnchangedRanges, headLine);
+      if (index % 2 === 0) return;
+      return baseToHead.forwardUnchangedRanges[index - 1] + headLine -
+        baseToHead.reverseUnchangedRanges[index - 1];
     }
 
     function addBlock(block) {
@@ -377,11 +380,11 @@
   }
 
   // Diff the four versions of a file involved in comparing two revisions that may have different
-  // bases.  The head-to-head diff ignores whitespace; the others derive unchanged line ranges for
-  // base change analysis.
-  function composeLineDiffs({left, right, leftBase, rightBase}) {
+  // bases.  The head-to-head diff ignores whitespace unless told otherwise; the others derive
+  // unchanged line ranges for base change analysis.
+  function composeLineDiffs({left, right, leftBase, rightBase, normalizeHeadWhitespace = true}) {
     return {
-      leftHeadToRightHead: diffLines(left, right, {normalizeWhitespace: true}),
+      leftHeadToRightHead: diffLines(left, right, {normalizeWhitespace: normalizeHeadWhitespace}),
       leftBaseToLeftHead: diffLines(leftBase, left, {deriveUnchangedRanges: true}),
       rightBaseToRightHead: diffLines(rightBase, right, {deriveUnchangedRanges: true}),
       leftBaseToRightBase: diffLines(leftBase, rightBase, {deriveUnchangedRanges: true})
@@ -401,7 +404,10 @@
   }) {
     left = left || '';
     right = right || '';
-    const lineDiffs = composeLineDiffs({left, right, leftBase, rightBase});
+    // Align the heads by exact text: ignoring whitespace reads better in a displayed diff, but can
+    // pair lines carried over from unrelated base lines, which then pass for base changes.
+    const lineDiffs =
+      composeLineDiffs({left, right, leftBase, rightBase, normalizeHeadWhitespace: false});
     const blocks = composeBlocks(
       lineDiffs, left ? left.split('\n') : [], right ? right.split('\n') : [],
       significantWhitespace);

@@ -31,6 +31,15 @@ test('a head that drops a base change is missing base changes', () => {
   }), {baseChangesOnly: true, baseChangesMissing: true});
 });
 
+test('deleting a line next to its whitespace variant is not a base change', () => {
+  // Aligning heads by whitespace-normalized text pairs the surviving line with the deleted one, so
+  // the pair comes from different base lines and mustn't count as a base change.
+  assert.deepEqual(computeBaseChanges({
+    leftBase: 'x\nitem\nitem \n', left: 'x\nitem\nitem \n',
+    rightBase: 'y\nitem\nitem \n', right: 'y\nitem \n'
+  }), {baseChangesOnly: false, baseChangesMissing: false});
+});
+
 test('missing files are treated as empty', () => {
   assert.deepEqual(computeBaseChanges({
     leftBase: null, left: 'one\n', rightBase: 'zero\n', right: 'zero\none\n'
