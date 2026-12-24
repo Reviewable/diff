@@ -1,0 +1,89 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  computeBaseChanges, decodeBlob, matchRenamedFilesBySha, matchRenamedFilesByContent
+} = require('../blocks.js');
+
+test('a clean rebase onto unrelated base changes has base changes only', () => {
+  const leftBase = 'one\ntwo\nthree\nfour\n';
+  const rightBase = 'zero\none\ntwo\nthree\nfour\n';
+  assert.deepEqual(computeBaseChanges({
+    leftBase, left: leftBase.replace('three', 'THREE'),
+    rightBase, right: rightBase.replace('three', 'THREE')
+  }), {baseChangesOnly: true, baseChangesMissing: false});
+});
+
+test('an edit made during the rebase is not a base change', () => {
+  const leftBase = 'one\ntwo\nthree\nfour\n';
+  const rightBase = 'zero\none\ntwo\nthree\nfour\n';
+  assert.deepEqual(computeBaseChanges({
+    leftBase, left: leftBase.replace('three', 'THREE'),
+    rightBase, right: rightBase.replace('three', 'THREE').replace('four', 'FOUR')
+  }), {baseChangesOnly: false, baseChangesMissing: false});
+});
+
+test('a head that drops a base change is missing base changes', () => {
+  const leftBase = 'one\ntwo\nthree\n';
+  const rightBase = 'one\nTWO\nthree\n';
+  assert.deepEqual(computeBaseChanges({
+    leftBase, left: 'one\ntwo\nthree\nfour\n',
+    rightBase, right: 'one\ntwo\nthree\nfour\n'
+  }), {baseChangesOnly: true, baseChangesMissing: true});
+});
+
+test('missing files are treated as empty', () => {
+  assert.deepEqual(computeBaseChanges({
+    leftBase: null, left: 'one\n', rightBase: 'zero\n', right: 'zero\none\n'
+  }), {baseChangesOnly: true, baseChangesMissing: false});
+});
+
+test('blobs decode using their declared charset, falling back to lossy decoding', () => {
+  assert.deepEqual(
+    decodeBlob(new TextEncoder().encode('h\u00e9llo\n'), 'application/vnd.github.raw'),
+    {content: 'h\u00e9llo\n', binary: false});
+  assert.deepEqual(
+    decodeBlob(new Uint8Array([0x68, 0xe9]), 'text/plain; charset=latin1'),
+    {content: 'h\u00e9', binary: false});
+  assert.deepEqual(
+    decodeBlob(new Uint8Array([0x68, 0xff]), undefined), {content: 'h\ufffd', binary: true});
+});
+
+test('renamed files match by sha first, then by similar contents', () => {
+  const lines = Array.from({length: 20}, (unused, i) => `line ${i}`);
+  const contents = {
+    old: lines.join('\n'), new: lines.map(line => line === 'line 3' ? 'LINE 3' : line).join('\n'),
+    other: 'something else entirely\n', moved: 'same\n', copy: 'same\n'
+  };
+  const files = [
+    {key: 'old', action: 'removed', sha: 'a', type: 'blob'},
+    {key: 'new', action: 'added', sha: 'b', type: 'blob'},
+    {key: 'other', action: 'added', sha: 'c', type: 'blob'},
+    {key: 'moved', action: 'removed', sha: 'd', type: 'blob'},
+    {key: 'copy', action: 'added', sha: 'd', type: 'blob'},
+    {key: 'sub', action: 'added', sha: 'e', type: 'commit'}
+  ];
+  const matching = matchRenamedFilesBySha(files);
+  assert.deepEqual(Object.keys(matching.filemap).sort(), ['copy', 'moved']);
+  assert.equal(matching.filemap.copy.key, 'moved');
+  assert.deepEqual(matching.added.map(file => file.key), ['new', 'other']);
+  assert.deepEqual(matching.removed.map(file => file.key), ['old']);
+  const filemap = matchRenamedFilesByContent(matching, file => contents[file.key]);
+  assert.equal(filemap.new.key, 'old');
+  assert.equal(filemap.old.key, 'new');
+  assert.equal(filemap.other, undefined);
+});
+
+test('rename matching ignores whitespace and rejects dissimilar files', () => {
+  const files = [
+    {key: 'old', action: 'removed', sha: 'a'}, {key: 'new', action: 'added', sha: 'b'}
+  ];
+  const similar = {old: 'a\nb\nc\n', new: '  a\n  b\n  c\n'};
+  assert.equal(
+    matchRenamedFilesByContent(matchRenamedFilesBySha(files), file => similar[file.key]).new.key,
+    'old');
+  const dissimilar = {old: 'a\nb\nc\n', new: 'x\ny\nz\n'};
+  assert.deepEqual(
+    matchRenamedFilesByContent(matchRenamedFilesBySha(files), file => dissimilar[file.key]), {});
+});
