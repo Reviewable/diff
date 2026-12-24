@@ -1544,14 +1544,20 @@ diff.prototype.diff_fromDelta = function(text1, delta) {
 };
 
 
-// In a browser, 'this' will be 'window'.
-// Users of node.js should 'require' the uncompressed version since Google's
-// JS compiler may break the following exports for non-browser environments.
-/** @suppress {globalThis} */
-this['diff'] = diff;
-/** @suppress {globalThis} */
-this['DIFF_DELETE'] = DIFF_DELETE;
-/** @suppress {globalThis} */
-this['DIFF_INSERT'] = DIFF_INSERT;
-/** @suppress {globalThis} */
-this['DIFF_EQUAL'] = DIFF_EQUAL;
+// Export explicitly as a CommonJS module where possible, since bundlers don't reliably bind
+// top-level 'this' to the module's exports.  In a browser or worker, 'this' will be the global
+// object.
+if (typeof module === 'object' && module.exports) {
+  module.exports = {
+    diff: diff, DIFF_DELETE: DIFF_DELETE, DIFF_INSERT: DIFF_INSERT, DIFF_EQUAL: DIFF_EQUAL
+  };
+} else {
+  /** @suppress {globalThis} */
+  this['diff'] = diff;
+  /** @suppress {globalThis} */
+  this['DIFF_DELETE'] = DIFF_DELETE;
+  /** @suppress {globalThis} */
+  this['DIFF_INSERT'] = DIFF_INSERT;
+  /** @suppress {globalThis} */
+  this['DIFF_EQUAL'] = DIFF_EQUAL;
+}
