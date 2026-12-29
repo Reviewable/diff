@@ -46,10 +46,21 @@ export interface RenameMatching<T extends RenameCandidate> {
  */
 export function matchRenamedFilesBySha<T extends RenameCandidate>(files: T[]): RenameMatching<T>;
 
+export interface RenameMatchingOptions {
+  /**
+   * The most pairs of files to run line diffs on, 100 by default.  Past it, pairs are ranked by the
+   * lines they share, which ignores line order.
+   */
+  diffBudget?: number;
+  /** Awaited before comparing each added file and before each line diff. */
+  pause?: () => unknown;
+}
+
 /**
  * Pairs up the remaining removed and added files with similar enough contents, most similar first,
- * and returns the completed filemap.  Compares every removed file with every added one.
+ * and returns the completed filemap.  Compares every removed file with every added one, but runs
+ * line diffs only on pairs that share enough lines.
  */
 export function matchRenamedFilesByContent<T extends RenameCandidate>(
-  matching: RenameMatching<T>, readContents: (file: T) => string
-): Record<string, T>;
+  matching: RenameMatching<T>, readContents: (file: T) => string, options?: RenameMatchingOptions
+): Promise<Record<string, T>>;

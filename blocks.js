@@ -419,6 +419,10 @@
   // Files whose contents differ by at most this fraction of their length can be renames.
   const RENAME_DISTANCE_THRESHOLD = 0.45;
 
+  // The most pairs of files to run line diffs on when matching renamed files by content, unless the
+  // caller sets its own budget.
+  const DEFAULT_RENAME_DIFF_BUDGET = 100;
+
   // Pair up removed and added files whose blobs are identical, the cheap first step of matching
   // renamed files.  Takes items of the form {key, action: 'added' | 'removed', sha, type} and returns
   // the filemap so far, which maps each paired file's key to the other file's item, along with the
@@ -448,9 +452,14 @@
 
   // Pair up the remaining removed and added files whose contents are similar enough, most similar
   // first, and add them to the filemap.  Takes the result of matchRenamedFilesBySha, minus any files
-  // to leave unmatched, and a function returning each file's contents.  This compares every removed
-  // file with every added one, so callers may want to bound the number of pairs first.
-  function matchRenamedFilesByContent({filemap, added, removed}, readContents) {
+  // to leave unmatched, and a function returning each file's contents.  Every removed file is
+  // compared with every added one, but only pairs that share enough lines get a full line diff, and
+  // only if there are at most diffBudget of them.  If given, pause is awaited before comparing each
+  // added file and before each line diff, so that callers can let other work run in between.
+  async function matchRenamedFilesByContent(
+    {filemap, added, removed}, readContents,
+    {diffBudget = DEFAULT_RENAME_DIFF_BUDGET, pause = () => undefined} = {}
+  ) {
     if (!added.length || !removed.length) return filemap;
     // Hash each line, ignoring whitespace, to a single character so that line diffs run on strings.
     const lineHash = {};
@@ -472,21 +481,61 @@
       }
       return chars.join('');
     }
-    const mungedTexts = new Map();
-    added.concat(removed).forEach(file => mungedTexts.set(file, munge(readContents(file))));
-    const pairs = [];
-    added.forEach(addedFile => {
+    // Count each file's lines, so that pairs can be ruled out without running the line diff.
+    function countLines(text) {
+      const counts = new Map();
+      // Count code units rather than iterating, which would join surrogate pairs into one line.
+      for (let i = 0; i < text.length; i++) {
+        const char = text.charCodeAt(i);
+        counts.set(char, (counts.get(char) || 0) + 1);
+      }
+      return counts;
+    }
+    function countSharedLines(counts, otherCounts) {
+      if (counts.size > otherCounts.size) [counts, otherCounts] = [otherCounts, counts];
+      let shared = 0;
+      counts.forEach((count, char) => {
+        shared += Math.min(count, otherCounts.get(char) || 0);
+      });
+      return shared;
+    }
+    const mungedTexts = new Map(), lineCounts = new Map();
+    added.concat(removed).forEach(file => {
+      const text = munge(readContents(file));
+      mungedTexts.set(file, text);
+      lineCounts.set(file, countLines(text));
+    });
+    const candidates = [];
+    for (const addedFile of added) {
+      await pause();
       const addedText = mungedTexts.get(addedFile);
       removed.forEach(removedFile => {
         const removedText = mungedTexts.get(removedFile);
         const denominator = Math.max(removedText.length, addedText.length);
         if (Math.abs(removedText.length - addedText.length) / denominator >
             RENAME_DISTANCE_THRESHOLD) return;
-        const distance =
-          dmp.diff_levenshtein(dmp.diff_main(removedText, addedText, false)) / denominator;
-        if (distance <= RENAME_DISTANCE_THRESHOLD) pairs.push({removedFile, addedFile, distance});
+        // Every line the two files don't share takes at least one edit, so this is a lower bound on
+        // the distance and skipping pairs above the threshold doesn't change the result.
+        const sharedLines =
+          countSharedLines(lineCounts.get(addedFile), lineCounts.get(removedFile));
+        const minDistance = (denominator - sharedLines) / denominator;
+        if (minDistance > RENAME_DISTANCE_THRESHOLD) return;
+        candidates.push({removedFile, addedFile, removedText, addedText, denominator, minDistance});
       });
-    });
+    }
+    // Past the budget, rank all pairs by the lower bound instead, which ignores line order.
+    const exact = candidates.length <= diffBudget;
+    const pairs = [];
+    for (const candidate of candidates) {
+      const {removedFile, addedFile, removedText, addedText, denominator} = candidate;
+      let distance = candidate.minDistance;
+      if (exact) {
+        await pause();
+        distance =
+          dmp.diff_levenshtein(dmp.diff_main(removedText, addedText, false)) / denominator;
+      }
+      if (distance <= RENAME_DISTANCE_THRESHOLD) pairs.push({removedFile, addedFile, distance});
+    }
     // A stable sort, so that equally distant pairs keep their order.
     pairs.sort((a, b) => a.distance - b.distance);
     pairs.forEach(pair => {

@@ -59,7 +59,7 @@ test('blobs decode using their declared charset, falling back to lossy decoding'
     decodeBlob(new Uint8Array([0x68, 0xff]), undefined), {content: 'h\ufffd', binary: true});
 });
 
-test('renamed files match by sha first, then by similar contents', () => {
+test('renamed files match by sha first, then by similar contents', async () => {
   const lines = Array.from({length: 20}, (unused, i) => `line ${i}`);
   const contents = {
     old: lines.join('\n'), new: lines.map(line => line === 'line 3' ? 'LINE 3' : line).join('\n'),
@@ -78,21 +78,78 @@ test('renamed files match by sha first, then by similar contents', () => {
   assert.equal(matching.filemap.copy.key, 'moved');
   assert.deepEqual(matching.added.map(file => file.key), ['new', 'other']);
   assert.deepEqual(matching.removed.map(file => file.key), ['old']);
-  const filemap = matchRenamedFilesByContent(matching, file => contents[file.key]);
+  const filemap = await matchRenamedFilesByContent(matching, file => contents[file.key]);
   assert.equal(filemap.new.key, 'old');
   assert.equal(filemap.old.key, 'new');
   assert.equal(filemap.other, undefined);
 });
 
-test('rename matching ignores whitespace and rejects dissimilar files', () => {
+test('rename matching ignores whitespace and rejects dissimilar files', async () => {
   const files = [
     {key: 'old', action: 'removed', sha: 'a'}, {key: 'new', action: 'added', sha: 'b'}
   ];
   const similar = {old: 'a\nb\nc\n', new: '  a\n  b\n  c\n'};
-  assert.equal(
-    matchRenamedFilesByContent(matchRenamedFilesBySha(files), file => similar[file.key]).new.key,
-    'old');
+  const filemap =
+    await matchRenamedFilesByContent(matchRenamedFilesBySha(files), file => similar[file.key]);
+  assert.equal(filemap.new.key, 'old');
   const dissimilar = {old: 'a\nb\nc\n', new: 'x\ny\nz\n'};
   assert.deepEqual(
-    matchRenamedFilesByContent(matchRenamedFilesBySha(files), file => dissimilar[file.key]), {});
+    await matchRenamedFilesByContent(matchRenamedFilesBySha(files), file => dissimilar[file.key]),
+    {});
+});
+
+test('rename matching compares line order within the diff budget', async () => {
+  const files = [
+    {key: 'old', action: 'removed', sha: 'a'}, {key: 'new', action: 'added', sha: 'b'}
+  ];
+  const lines = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+  const contents = {old: lines.join('\n') + '\n', new: lines.slice().reverse().join('\n') + '\n'};
+  const readContents = file => contents[file.key];
+  assert.deepEqual(
+    await matchRenamedFilesByContent(matchRenamedFilesBySha(files), readContents), {});
+  // Without a budget for line diffs, only the shared lines count.
+  const filemap = await matchRenamedFilesByContent(
+    matchRenamedFilesBySha(files), readContents, {diffBudget: 0});
+  assert.equal(filemap.new.key, 'old');
+});
+
+test('rename matching ranks pairs by shared lines past the diff budget', async () => {
+  const common = Array.from({length: 20}, (_, i) => `common ${i}`);
+  const files = [], contents = {};
+  for (let i = 0; i < 12; i++) {
+    files.push({key: `old${i}`, action: 'removed', sha: `a${i}`});
+    files.push({key: `new${i}`, action: 'added', sha: `b${i}`});
+    contents[`old${i}`] = [...common, `unique ${i}`, `edited ${i}`].join('\n');
+    contents[`new${i}`] = [...common, `unique ${i}`, `EDITED ${i}`].join('\n');
+  }
+  const readContents = file => contents[file.key];
+  // 144 pairs share enough lines: past the default budget, but within a raised one.
+  for (const [diffBudget, expectedPauses] of [[undefined, 12], [144, 12 + 144]]) {
+    let pauses = 0;
+    const filemap = await matchRenamedFilesByContent(
+      matchRenamedFilesBySha(files), readContents, {diffBudget, pause: () => {pauses++;}});
+    for (let i = 0; i < 12; i++) assert.equal(filemap[`new${i}`].key, `old${i}`);
+    assert.equal(pauses, expectedPauses);
+  }
+});
+
+test('rename matching counts lines whose codes form surrogate pairs separately', async () => {
+  // Hash enough distinct lines first that later ones get codes in the surrogate ranges.
+  const highs = Array.from({length: 50}, (_, i) => `high ${i}`);
+  const lows = Array.from({length: 50}, (_, i) => `low ${i}`);
+  const filler = [
+    ...Array.from({length: 0xD7FF}, (_, i) => `filler ${i}`), ...highs,
+    ...Array.from({length: 0xDC00 - 0xD800 - 50}, (_, i) => `padding ${i}`), ...lows
+  ].join('\n') + '\n';
+  const body = highs.flatMap((line, i) => [line, lows[i]]);
+  const contents = {
+    filler, new: body.join('\n') + '\n', old: body.map(line => `  ${line}`).join('\n') + '\n'
+  };
+  const files = [
+    {key: 'filler', action: 'added', sha: 'a'}, {key: 'new', action: 'added', sha: 'b'},
+    {key: 'old', action: 'removed', sha: 'c'}
+  ];
+  const filemap =
+    await matchRenamedFilesByContent(matchRenamedFilesBySha(files), file => contents[file.key]);
+  assert.equal(filemap.new.key, 'old');
 });
