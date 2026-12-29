@@ -1,7 +1,8 @@
 /**
- * Line-level diffing and base change analysis, shared by Reviewable's diff worker in the browser
- * and its server.  Loads as a CommonJS module in Node, or with importScripts in a worker, where it
- * expects diff.js to have been loaded first and exposes its API as the `diffBlocks` global.
+ * Line-level diffing, base change analysis and renamed file matching, shared by Reviewable's diff
+ * worker in the browser and its server.  Loads as a CommonJS module in Node, or with importScripts
+ * in a worker, where it expects diff.js to have been loaded first and exposes its API as the
+ * `diffBlocks` global.
  */
 
 (function(root, factory) {
@@ -417,6 +418,123 @@
     };
   }
 
+  // Files whose contents differ by at most this fraction of their length can be renames.
+  const RENAME_DISTANCE_THRESHOLD = 0.45;
+
+  // The most pairs of files to run line diffs on when matching renamed files by content.
+  const RENAME_DIFF_BUDGET = 100;
+
+  // Pair up removed and added files whose blobs are identical, the cheap first step of matching
+  // renamed files.  Takes items of the form {key, action: 'added' | 'removed', sha, type} and returns
+  // the filemap so far, which maps each paired file's key to the other file's item, along with the
+  // files left to match by content.  Submodules are only ever matched by sha.
+  function matchRenamedFilesBySha(files) {
+    const filemap = {};
+    const addedFilesBySha = {};
+    files.forEach(file => {
+      if (file.action === 'added') addedFilesBySha[file.sha] = file;
+    });
+    files.forEach(file => {
+      if (file.action !== 'removed') return;
+      const addedFile = addedFilesBySha[file.sha];
+      if (addedFile && addedFile.type === file.type) {
+        filemap[addedFile.key] = file;
+        filemap[file.key] = addedFile;
+        delete addedFilesBySha[file.sha];
+      }
+    });
+    const remaining = files.filter(file => !(file.key in filemap) && file.type !== 'commit');
+    return {
+      filemap,
+      added: remaining.filter(file => file.action === 'added'),
+      removed: remaining.filter(file => file.action === 'removed')
+    };
+  }
+
+  // Pair up the remaining removed and added files whose contents are similar enough, most similar
+  // first, and add them to the filemap.  Takes the result of matchRenamedFilesBySha, minus any files
+  // to leave unmatched, and a function returning each file's contents.  Every removed file is
+  // compared with every added one, but only pairs that share enough lines get a full line diff, and
+  // only if there are at most RENAME_DIFF_BUDGET of them.
+  function matchRenamedFilesByContent({filemap, added, removed}, readContents) {
+    if (!added.length || !removed.length) return filemap;
+    // Hash each line, ignoring whitespace, to a single character so that line diffs run on strings.
+    const lineHash = {};
+    let lineIndex = 0;
+    function munge(text) {
+      const chars = [];
+      let lineStart = 0, lineEnd = -1;
+      while (lineEnd < text.length - 1) {
+        lineEnd = text.indexOf('\n', lineStart);
+        if (lineEnd === -1) lineEnd = text.length - 1;
+        const line = text.substring(lineStart, lineEnd + 1).replace(WHITESPACE_REGEX, '');
+        lineStart = lineEnd + 1;
+        let charCode = lineHash[line];
+        if (!charCode) {
+          charCode = ++lineIndex;
+          lineHash[line] = charCode;
+        }
+        chars.push(String.fromCharCode(charCode));
+      }
+      return chars.join('');
+    }
+    // Count each file's lines, so that pairs can be ruled out without running the line diff.
+    function countLines(text) {
+      const counts = new Map();
+      for (const char of text) counts.set(char, (counts.get(char) || 0) + 1);
+      return counts;
+    }
+    function countSharedLines(counts, otherCounts) {
+      if (counts.size > otherCounts.size) [counts, otherCounts] = [otherCounts, counts];
+      let shared = 0;
+      counts.forEach((count, char) => {
+        shared += Math.min(count, otherCounts.get(char) || 0);
+      });
+      return shared;
+    }
+    const mungedTexts = new Map(), lineCounts = new Map();
+    added.concat(removed).forEach(file => {
+      const text = munge(readContents(file));
+      mungedTexts.set(file, text);
+      lineCounts.set(file, countLines(text));
+    });
+    const candidates = [];
+    added.forEach(addedFile => {
+      const addedText = mungedTexts.get(addedFile);
+      removed.forEach(removedFile => {
+        const removedText = mungedTexts.get(removedFile);
+        const denominator = Math.max(removedText.length, addedText.length);
+        if (Math.abs(removedText.length - addedText.length) / denominator >
+            RENAME_DISTANCE_THRESHOLD) return;
+        // Every line the two files don't share takes at least one edit, so this is a lower bound on
+        // the distance and skipping pairs above the threshold doesn't change the result.
+        const sharedLines =
+          countSharedLines(lineCounts.get(addedFile), lineCounts.get(removedFile));
+        const minDistance = (denominator - sharedLines) / denominator;
+        if (minDistance > RENAME_DISTANCE_THRESHOLD) return;
+        candidates.push({removedFile, addedFile, removedText, addedText, denominator, minDistance});
+      });
+    });
+    // Past the budget, rank all pairs by the lower bound instead, which ignores line order.
+    const exact = candidates.length <= RENAME_DIFF_BUDGET;
+    const pairs = [];
+    candidates.forEach(candidate => {
+      const {removedFile, addedFile, removedText, addedText, denominator} = candidate;
+      const distance = exact ?
+        dmp.diff_levenshtein(dmp.diff_main(removedText, addedText, false)) / denominator :
+        candidate.minDistance;
+      if (distance <= RENAME_DISTANCE_THRESHOLD) pairs.push({removedFile, addedFile, distance});
+    });
+    // A stable sort, so that equally distant pairs keep their order.
+    pairs.sort((a, b) => a.distance - b.distance);
+    pairs.forEach(pair => {
+      if (pair.addedFile.key in filemap || pair.removedFile.key in filemap) return;
+      filemap[pair.addedFile.key] = pair.removedFile;
+      filemap[pair.removedFile.key] = pair.addedFile;
+    });
+    return filemap;
+  }
+
   // Decode a raw blob as text using the charset GitHub declares for it, falling back to lossy
   // decoding for content that isn't valid in that encoding, which then counts as binary.
   function decodeBlob(bytes, contentType) {
@@ -454,6 +572,6 @@
 
   return {
     WHITESPACE_REGEX, composeLineDiffs, areBaseChangesMissing, composeBlocks, computeBaseChanges,
-    decodeBlob, escapeHtml
+    decodeBlob, escapeHtml, matchRenamedFilesBySha, matchRenamedFilesByContent
   };
 });

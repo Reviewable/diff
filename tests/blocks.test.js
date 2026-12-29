@@ -2,7 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {computeBaseChanges, decodeBlob} = require('../blocks.js');
+const {
+  computeBaseChanges, decodeBlob, matchRenamedFilesBySha, matchRenamedFilesByContent
+} = require('../blocks.js');
 
 test('a clean rebase onto unrelated base changes has base changes only', () => {
   const leftBase = 'one\ntwo\nthree\nfour\n';
@@ -55,4 +57,66 @@ test('blobs decode using their declared charset, falling back to lossy decoding'
     {content: 'h\u00e9', binary: false});
   assert.deepEqual(
     decodeBlob(new Uint8Array([0x68, 0xff]), undefined), {content: 'h\ufffd', binary: true});
+});
+
+test('renamed files match by sha first, then by similar contents', () => {
+  const lines = Array.from({length: 20}, (unused, i) => `line ${i}`);
+  const contents = {
+    old: lines.join('\n'), new: lines.map(line => line === 'line 3' ? 'LINE 3' : line).join('\n'),
+    other: 'something else entirely\n', moved: 'same\n', copy: 'same\n'
+  };
+  const files = [
+    {key: 'old', action: 'removed', sha: 'a', type: 'blob'},
+    {key: 'new', action: 'added', sha: 'b', type: 'blob'},
+    {key: 'other', action: 'added', sha: 'c', type: 'blob'},
+    {key: 'moved', action: 'removed', sha: 'd', type: 'blob'},
+    {key: 'copy', action: 'added', sha: 'd', type: 'blob'},
+    {key: 'sub', action: 'added', sha: 'e', type: 'commit'}
+  ];
+  const matching = matchRenamedFilesBySha(files);
+  assert.deepEqual(Object.keys(matching.filemap).sort(), ['copy', 'moved']);
+  assert.equal(matching.filemap.copy.key, 'moved');
+  assert.deepEqual(matching.added.map(file => file.key), ['new', 'other']);
+  assert.deepEqual(matching.removed.map(file => file.key), ['old']);
+  const filemap = matchRenamedFilesByContent(matching, file => contents[file.key]);
+  assert.equal(filemap.new.key, 'old');
+  assert.equal(filemap.old.key, 'new');
+  assert.equal(filemap.other, undefined);
+});
+
+test('rename matching ignores whitespace and rejects dissimilar files', () => {
+  const files = [
+    {key: 'old', action: 'removed', sha: 'a'}, {key: 'new', action: 'added', sha: 'b'}
+  ];
+  const similar = {old: 'a\nb\nc\n', new: '  a\n  b\n  c\n'};
+  assert.equal(
+    matchRenamedFilesByContent(matchRenamedFilesBySha(files), file => similar[file.key]).new.key,
+    'old');
+  const dissimilar = {old: 'a\nb\nc\n', new: 'x\ny\nz\n'};
+  assert.deepEqual(
+    matchRenamedFilesByContent(matchRenamedFilesBySha(files), file => dissimilar[file.key]), {});
+});
+
+test('rename matching compares line order, not just shared lines', () => {
+  const files = [
+    {key: 'old', action: 'removed', sha: 'a'}, {key: 'new', action: 'added', sha: 'b'}
+  ];
+  const lines = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+  const contents = {old: lines.join('\n') + '\n', new: lines.slice().reverse().join('\n') + '\n'};
+  assert.deepEqual(
+    matchRenamedFilesByContent(matchRenamedFilesBySha(files), file => contents[file.key]), {});
+});
+
+test('rename matching ranks pairs by shared lines past the diff budget', () => {
+  const common = Array.from({length: 20}, (_, i) => `common ${i}`);
+  const files = [], contents = {};
+  for (let i = 0; i < 12; i++) {
+    files.push({key: `old${i}`, action: 'removed', sha: `a${i}`});
+    files.push({key: `new${i}`, action: 'added', sha: `b${i}`});
+    contents[`old${i}`] = [...common, `unique ${i}`, `edited ${i}`].join('\n');
+    contents[`new${i}`] = [...common, `unique ${i}`, `EDITED ${i}`].join('\n');
+  }
+  const filemap =
+    matchRenamedFilesByContent(matchRenamedFilesBySha(files), file => contents[file.key]);
+  for (let i = 0; i < 12; i++) assert.equal(filemap[`new${i}`].key, `old${i}`);
 });
