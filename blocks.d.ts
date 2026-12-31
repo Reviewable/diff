@@ -5,8 +5,6 @@ export interface BaseChanges {
   baseChangesMissing: boolean;
 }
 
-export type SignificantWhitespace = 'all' | 'leading' | 'none';
-
 /**
  * Compares two revisions of a file that may have different bases, given the four file contents
  * (null for a missing file).
@@ -16,7 +14,6 @@ export function computeBaseChanges(files: {
   right: string | null;
   leftBase: string | null;
   rightBase: string | null;
-  significantWhitespace?: SignificantWhitespace;
 }): BaseChanges;
 
 /**
