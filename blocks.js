@@ -383,12 +383,21 @@
   // Diff the four versions of a file involved in comparing two revisions that may have different
   // bases.  The head-to-head diff ignores whitespace unless told otherwise; the others derive
   // unchanged line ranges for base change analysis.
-  function composeLineDiffs({left, right, leftBase, rightBase, normalizeHeadWhitespace = true}) {
+  function composeLineDiffs(files) {
+    const lineDiffs = {};
+    for (const [name, args] of Object.entries(listLineDiffs(files))) {
+      lineDiffs[name] = diffLines(...args);
+    }
+    return lineDiffs;
+  }
+
+  // The arguments to diffLines for each of composeLineDiffs' diffs, by name.
+  function listLineDiffs({left, right, leftBase, rightBase, normalizeHeadWhitespace = true}) {
     return {
-      leftHeadToRightHead: diffLines(left, right, {normalizeWhitespace: normalizeHeadWhitespace}),
-      leftBaseToLeftHead: diffLines(leftBase, left, {deriveUnchangedRanges: true}),
-      rightBaseToRightHead: diffLines(rightBase, right, {deriveUnchangedRanges: true}),
-      leftBaseToRightBase: diffLines(leftBase, rightBase, {deriveUnchangedRanges: true})
+      leftHeadToRightHead: [left, right, {normalizeWhitespace: normalizeHeadWhitespace}],
+      leftBaseToLeftHead: [leftBase, left, {deriveUnchangedRanges: true}],
+      rightBaseToRightHead: [rightBase, right, {deriveUnchangedRanges: true}],
+      leftBaseToRightBase: [leftBase, rightBase, {deriveUnchangedRanges: true}]
     };
   }
 
@@ -398,15 +407,23 @@
 
   // Determine whether the differences between two revisions of a file come only from changes to
   // their bases, and whether the right revision is missing any of the right base's changes.  Takes
-  // the four file contents as strings (null for a missing file) and returns the values Reviewable
-  // stores as the file's basemap.
-  function computeBaseChanges({left, right, leftBase, rightBase}) {
+  // the four file contents as strings (null for a missing file) and resolves to the values
+  // Reviewable stores as the file's basemap.  If given, pause is awaited before each of the line
+  // diffs, which can each take up to a second, so that callers can let other work run in between.
+  async function computeBaseChanges(
+    {left, right, leftBase, rightBase}, {pause = () => undefined} = {}
+  ) {
     left = left || '';
     right = right || '';
     // Align the heads by exact text: ignoring whitespace reads better in a displayed diff, but can
     // pair lines carried over from unrelated base lines, which then pass for base changes.
-    const lineDiffs =
-      composeLineDiffs({left, right, leftBase, rightBase, normalizeHeadWhitespace: false});
+    const lineDiffs = {};
+    const diffs =
+      listLineDiffs({left, right, leftBase, rightBase, normalizeHeadWhitespace: false});
+    for (const [name, args] of Object.entries(diffs)) {
+      await pause();
+      lineDiffs[name] = diffLines(...args);
+    }
     // Exactly aligned lines are identical, so the significant whitespace doesn't matter here.
     const blocks = composeBlocks(
       lineDiffs, left ? left.split('\n') : [], right ? right.split('\n') : [], 'all');
@@ -418,6 +435,17 @@
 
   // Files whose contents differ by at most this fraction of their length can be renames.
   const RENAME_DISTANCE_THRESHOLD = 0.45;
+
+  // The most pairs of files to run line diffs on when matching renamed files by content, unless the
+  // caller sets its own budget.
+  const DEFAULT_RENAME_DIFF_BUDGET = 100;
+
+  // Matching renamed files by content encodes each distinct line as a character other than \0.
+  const MAX_RENAME_LINE_CODES = 0xffff;
+
+  // The most lines that matching renamed files by content looks up to count the lines pairs of
+  // files share, about four seconds' worth, past which it leaves the files unmatched.
+  const MAX_RENAME_LINE_LOOKUPS = 1e8;
 
   // Pair up removed and added files whose blobs are identical, the cheap first step of matching
   // renamed files.  Takes items of the form {key, action: 'added' | 'removed', sha, type} and returns
@@ -447,49 +475,145 @@
   }
 
   // Pair up the remaining removed and added files whose contents are similar enough, most similar
-  // first, and add them to the filemap.  Takes the result of matchRenamedFilesBySha, minus any files
-  // to leave unmatched, and a function returning each file's contents.  This compares every removed
-  // file with every added one, so callers may want to bound the number of pairs first.
-  function matchRenamedFilesByContent({filemap, added, removed}, readContents) {
-    if (!added.length || !removed.length) return filemap;
-    // Hash each line, ignoring whitespace, to a single character so that line diffs run on strings.
-    const lineHash = {};
-    let lineIndex = 0;
+  // first, and add them to the filemap.  Takes the result of matchRenamedFilesBySha and a function
+  // that returns a file's contents, or a promise for them, or null to leave the file out.  It's
+  // called for one file at a time, and only the file's lines are kept, encoded to a character each,
+  // so that callers can let go of the contents.  Every removed file is compared with every added
+  // one, but only pairs that share enough lines get a line diff.  If more than diffBudget pairs do,
+  // only the ones sharing the most lines get a line diff, and the rest are left unmatched, as
+  // matching without a line diff would pair up the wrong files.  Files are also left unmatched if
+  // they bring the distinct lines read so far past what can be encoded, and all of them are left
+  // unmatched if counting the lines that pairs share would take too long.  If given, pause is
+  // awaited between steps, so that callers can let other work run in between.
+  async function matchRenamedFilesByContent(
+    {filemap, added, removed}, readContents,
+    {diffBudget = DEFAULT_RENAME_DIFF_BUDGET, pause = () => undefined} = {}
+  ) {
+    // Nothing can match without a line diff, so there's no point reading files without a budget.
+    if (!added.length || !removed.length || !diffBudget) return filemap;
+    // Encode each line, ignoring whitespace, as a single character so that line diffs run on
+    // strings.  Returns undefined once there are no characters left.
+    const lineCodes = new Map();
     function munge(text) {
-      const chars = [];
+      const chars = [], newLines = [];
       let lineStart = 0, lineEnd = -1;
       while (lineEnd < text.length - 1) {
         lineEnd = text.indexOf('\n', lineStart);
         if (lineEnd === -1) lineEnd = text.length - 1;
         const line = text.substring(lineStart, lineEnd + 1).replace(WHITESPACE_REGEX, '');
         lineStart = lineEnd + 1;
-        let charCode = lineHash[line];
-        if (!charCode) {
-          charCode = ++lineIndex;
-          lineHash[line] = charCode;
+        let charCode = lineCodes.get(line);
+        if (charCode === undefined) {
+          if (lineCodes.size >= MAX_RENAME_LINE_CODES) {
+            // Give back the codes this file took, so that it doesn't crowd out the files after it.
+            for (const newLine of newLines) lineCodes.delete(newLine);
+            return;
+          }
+          charCode = lineCodes.size + 1;
+          lineCodes.set(line, charCode);
+          newLines.push(line);
         }
         chars.push(String.fromCharCode(charCode));
       }
       return chars.join('');
     }
-    const mungedTexts = new Map();
-    added.concat(removed).forEach(file => mungedTexts.set(file, munge(readContents(file))));
-    const pairs = [];
-    added.forEach(addedFile => {
-      const addedText = mungedTexts.get(addedFile);
-      removed.forEach(removedFile => {
-        const removedText = mungedTexts.get(removedFile);
-        const denominator = Math.max(removedText.length, addedText.length);
-        if (Math.abs(removedText.length - addedText.length) / denominator >
-            RENAME_DISTANCE_THRESHOLD) return;
-        const distance =
-          dmp.diff_levenshtein(dmp.diff_main(removedText, addedText, false)) / denominator;
-        if (distance <= RENAME_DISTANCE_THRESHOLD) pairs.push({removedFile, addedFile, distance});
+    // Count each file's lines, so that pairs can be ruled out without running the line diff.
+    function countLines(text) {
+      const counts = new Map();
+      // Count code units rather than iterating, which would join surrogate pairs into one line.
+      for (let i = 0; i < text.length; i++) {
+        const char = text.charCodeAt(i);
+        counts.set(char, (counts.get(char) || 0) + 1);
+      }
+      return counts;
+    }
+    function countSharedLines(counts, otherCounts) {
+      if (counts.size > otherCounts.size) [counts, otherCounts] = [otherCounts, counts];
+      let shared = 0;
+      counts.forEach((count, char) => {
+        shared += Math.min(count, otherCounts.get(char) || 0);
       });
-    });
+      return shared;
+    }
+    const encodedFiles = new Map();
+    for (const file of added.concat(removed)) {
+      await pause();
+      const contents = await readContents(file);
+      if (contents === null || contents === undefined) continue;
+      const text = munge(contents);
+      // Once out of characters, files with lines not seen before are left unmatched.
+      if (text === undefined) continue;
+      // Empty files have no lines to compare, so only identical blobs can match them.
+      if (text) encodedFiles.set(file, {text, counts: countLines(text)});
+    }
+    const addedFiles = added.filter(file => encodedFiles.has(file));
+    const removedFiles = removed.filter(file => encodedFiles.has(file));
+    // Files whose lengths differ too much can't be renames, whatever lines they share.
+    function haveCloseLengths(text, otherText) {
+      return Math.abs(text.length - otherText.length) /
+        Math.max(text.length, otherText.length) <= RENAME_DISTANCE_THRESHOLD;
+    }
+    // Counting shared lines looks up each distinct line of the smaller file in the other, so add
+    // those up first, which is cheap, rather than let the budget of line diffs bound only them.
+    let lineLookups = 0;
+    for (const addedFile of addedFiles) {
+      await pause();
+      const {text: addedText, counts: addedCounts} = encodedFiles.get(addedFile);
+      for (const removedFile of removedFiles) {
+        const {text: removedText, counts: removedCounts} = encodedFiles.get(removedFile);
+        if (!haveCloseLengths(addedText, removedText)) continue;
+        lineLookups += Math.min(addedCounts.size, removedCounts.size);
+      }
+      if (lineLookups > MAX_RENAME_LINE_LOOKUPS) return filemap;
+    }
+    // The pairs to run line diffs on.  Once there are more than the budget allows, they're kept
+    // sorted by the lower bound on their distance, so that only the most promising ones remain.
+    const candidates = [];
+    let overBudget = false;
+    for (const addedFile of addedFiles) {
+      await pause();
+      const {text: addedText, counts: addedCounts} = encodedFiles.get(addedFile);
+      for (const removedFile of removedFiles) {
+        const {text: removedText, counts: removedCounts} = encodedFiles.get(removedFile);
+        if (!haveCloseLengths(addedText, removedText)) continue;
+        const denominator = Math.max(removedText.length, addedText.length);
+        // Every line the two files don't share takes at least one edit, so this is a lower bound on
+        // the distance and skipping pairs above the threshold doesn't change the result.
+        const sharedLines = countSharedLines(addedCounts, removedCounts);
+        const minDistance = (denominator - sharedLines) / denominator;
+        if (minDistance > RENAME_DISTANCE_THRESHOLD) continue;
+        const candidate = {removedFile, addedFile, minDistance};
+        if (candidates.length < diffBudget) {
+          candidates.push(candidate);
+          continue;
+        }
+        if (!overBudget) {
+          // A stable sort, so that equally close pairs keep their order.
+          candidates.sort((a, b) => a.minDistance - b.minDistance);
+          overBudget = true;
+        }
+        if (!(minDistance < last(candidates).minDistance)) continue;
+        // Insert after any equally close pairs, for the same reason.
+        const index =
+          sortedIndex(candidates, minDistance, {iteratee: pair => pair.minDistance, after: true});
+        candidates.splice(index, 0, candidate);
+        candidates.pop();
+      }
+    }
+    // Keep the pairs close enough to be renames in place, as there can be very many of them.
+    let numPairs = 0;
+    for (const candidate of candidates) {
+      await pause();
+      const removedText = encodedFiles.get(candidate.removedFile).text;
+      const addedText = encodedFiles.get(candidate.addedFile).text;
+      candidate.distance = dmp.diff_levenshtein(dmp.diff_main(removedText, addedText, false)) /
+        Math.max(removedText.length, addedText.length);
+      if (candidate.distance <= RENAME_DISTANCE_THRESHOLD) candidates[numPairs++] = candidate;
+    }
+    candidates.length = numPairs;
     // A stable sort, so that equally distant pairs keep their order.
-    pairs.sort((a, b) => a.distance - b.distance);
-    pairs.forEach(pair => {
+    candidates.sort((a, b) => a.distance - b.distance);
+    candidates.forEach(pair => {
       if (pair.addedFile.key in filemap || pair.removedFile.key in filemap) return;
       filemap[pair.addedFile.key] = pair.removedFile;
       filemap[pair.removedFile.key] = pair.addedFile;
@@ -515,12 +639,14 @@
     return array[array.length - 1];
   }
 
-  // Find the lowest index at which value could be inserted into a sorted array of numbers.
-  function sortedIndex(array, value) {
+  // Find the lowest index at which value could be inserted into a sorted array of numbers, or the
+  // highest if after is set.  The array can also be sorted by the numbers iteratee maps it to.
+  function sortedIndex(array, value, {iteratee = item => item, after = false} = {}) {
     let low = 0, high = array.length;
     while (low < high) {
       const middle = Math.floor((low + high) / 2);
-      if (array[middle] < value) low = middle + 1; else high = middle;
+      const item = iteratee(array[middle]);
+      if (item < value || after && item === value) low = middle + 1; else high = middle;
     }
     return low;
   }
